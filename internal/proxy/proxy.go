@@ -11,6 +11,7 @@ package proxy
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,10 +49,19 @@ type Proxy struct {
 func New(upstream string) (*Proxy, error) {
 	u, err := url.Parse(upstream)
 	if err != nil {
-		return nil, fmt.Errorf("proxy: parse upstream %q: %w", upstream, err)
+		// url.Error embeds the raw URL, and --upstream can carry a credential
+		// (userinfo or ?api_key=...), so report the underlying parse cause —
+		// which has no URL — alongside the redacted display form (v0.13.0,
+		// fix-upstream-error-credential-leak: both this message and the
+		// not-absolute message below used to echo the raw string verbatim).
+		var uerr *url.Error
+		if errors.As(err, &uerr) {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("proxy: parse upstream %q: %v", RedactedUpstream(upstream), err)
 	}
 	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("proxy: upstream must be an absolute URL like http://localhost:8080, got %q", upstream)
+		return nil, fmt.Errorf("proxy: upstream must be an absolute URL like http://localhost:8080, got %q", RedactedUpstream(upstream))
 	}
 
 	rp := httputil.NewSingleHostReverseProxy(u)
@@ -119,18 +129,55 @@ func (p *Proxy) errorHandler(w http.ResponseWriter, _ *http.Request, err error) 
 // commonly rides there as ?api_key=... and the reverse proxy forwards it on
 // every request, so it is a live credential — the v0.6.0 fix closed the
 // userinfo channel and left this one open. Nothing functional is lost because
-// this string is display-only (the forwarded upstream keeps its query). If raw
-// is not a valid URL it is returned verbatim so a non-URL upstream string is
-// still surfaced.
+// this string is display-only (the forwarded upstream keeps its query).
+//
+// v0.13.0 (fix-upstream-error-credential-leak): when raw does not parse, it is
+// no longer returned verbatim — a setup error (a stray %-escape, a bare
+// user:pass@host string) must not print the credential either, so the fallback
+// strips the query and userinfo textually. A credential can only survive if it
+// sits somewhere this display helper does not model, which is not a URL
+// credential channel.
 func RedactedUpstream(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+	if err != nil || u.Host == "" {
+		// Two shapes land here: input url.Parse rejects (a stray %-escape) and
+		// rootless input it parses as scheme+opaque (user:secret@host:8080, where
+		// the userinfo-looking part sits in Opaque, not User). Neither has an
+		// authority url.URL can redact, so strip textually.
+		return redactUnparsableUpstream(raw)
 	}
 	c := *u
 	c.User = nil
 	c.RawQuery = ""
 	return c.String()
+}
+
+// redactUnparsableUpstream strips the two credential channels (query string and
+// userinfo) from a string url.Parse rejects, so the display path never echoes a
+// credential even for an input it cannot parse. It is deliberately textual:
+// without a successful parse there is no authority boundary to trust, only the
+// conventional "scheme://userinfo@host/path?query" shape.
+func redactUnparsableUpstream(raw string) string {
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+	schemeEnd := strings.Index(raw, "://")
+	prefix := ""
+	rest := raw
+	if schemeEnd >= 0 {
+		prefix = raw[:schemeEnd+3]
+		rest = raw[schemeEnd+3:]
+	}
+	// The authority ends at the first '/'; an '@' after it is a path character,
+	// not userinfo.
+	authority, tail := rest, ""
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		authority, tail = rest[:i], rest[i:]
+	}
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+	return prefix + authority + tail
 }
 
 // isChatCompletionsPath reports whether path is the OpenAI chat-completions

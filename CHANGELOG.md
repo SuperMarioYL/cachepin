@@ -4,6 +4,72 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-03
+
+This release fixes four defects found by reading the shipped v0.12.0 source and
+reproducing them against the tag, plus one lockstep guard. With 0 open GitHub
+issues (cold-start), v0.13.0 stays bug-hunt anchored, no new breadth.
+
+### Fixed
+
+- **The `--pin` re-marshal no longer rewrites message bytes it did not mean to
+  change** (milestone `m2_fix_pin_remarshal_rewrites_message_bytes`). Under
+  `--pin` every reconciled turn re-serializes the whole request, and
+  `Message.MarshalJSON` rebuilt each message through `encoding/json`:
+  `content`/`tool_calls` are `json.RawMessage`, so `<`, `>` and `&` inside them
+  were HTML-escaped (`<` → `\u003c`), an interleaved `cache_control` was moved
+  after `content`, and explicitly empty `name`/`tool_call_id` were dropped. The
+  upstream prefix cache keys on body bytes, so the first such character changed
+  the forwarded body while the metrics reported `0 tokens reprocessed` — the
+  same fidelity class v0.8.0 and v0.9.0 fixed one level up. A probe with
+  `content: "compare a<b && c>d"` came back as
+  `compare a\u003cb \u0026\u0026 c\u003ed`. Messages now record their source key
+  order, `content`/`tool_calls` are written verbatim in that order, and the
+  messages array is assembled without handing it back to `encoding/json`;
+  `wireBytes` uses the same path so the linter's byte offsets match the body
+  that is forwarded.
+
+- **Upstream credentials no longer leak into proxy setup errors**
+  (milestone `m1_fix_upstream_error_credential_leak`). `proxy.New` echoed the
+  raw `--upstream` in both of its configuration errors, and the parse-error
+  path also wrapped `url.Error`, whose message embeds that URL. A bad escape or
+  a rootless `user:pass@host` upstream printed the literal password on stderr —
+  undoing the startup-log and 502-body redaction. Both errors now go through
+  `RedactedUpstream`, a wrapped `url.Error` is unwrapped to its URL-free cause,
+  and `RedactedUpstream` gained a textual fallback for inputs `url.Parse` cannot
+  give an authority (drop the query, strip userinfo before the host).
+
+- **The per-turn human line no longer claims 100% preserved on a mutation**
+  (milestone `m3_fix_human_line_reports_100_percent_on_mutation`). A mutated
+  turn always has LCP < PrevLen, but `%.0f` rounded 99.5 up to `100%`, printing
+  `prefix preserved 100% | ~12k tokens reprocessed | MUTATION at msg[199]` on
+  one line. The integer form is kept everywhere else; only a mutated turn that
+  would round to 100 renders its truncated one-decimal value (99.5%).
+
+- **A dropped message is reported as a message-count change, not a message
+  index the request does not have**
+  (milestone `m4_fix_human_line_dropped_message_index`). When the harness drops
+  a tail message the tracker sets `MutationIndex = len(incoming)`, so the line
+  said `MUTATION at msg[2]` for a request containing only msg[0] and msg[1] and
+  the linter's `message-count` explanation was suppressed. The line now reports
+  `messages dropped (count 3 -> 2)`; a within-array rewrite keeps
+  `MUTATION at msg[k]`.
+
+### Quality
+
+- **The version lockstep guard now also covers the site changelog prose**
+  (milestone `m5_quality_lockstep_site_changelog_prose`).
+  `TestVersionLockstep` guards `VERSION`, `content_version`, the CHANGELOG head
+  and `changelog[0].version`, but not the head entry's rendered zh/en text,
+  which begins with the release (`vX.Y.Z：…` / `vX.Y.Z: …`). A release that
+  bumped the fields but forgot the prose shipped a site whose newest entry was
+  labelled one version while its body described another; on the v0.12.0 tag,
+  editing that prose to name v0.11.0 left the suite green. The new
+  `TestSiteChangelogProseNamesCurrentVersion` fails if the prose does not name
+  `v`+`VERSION`.
+
+[0.13.0]: https://github.com/SuperMarioYL/cachepin/releases/tag/v0.13.0
+
 ## [0.12.0] - 2026-10-27
 
 This release fixes four defects found by reading the shipped v0.11.0 source and

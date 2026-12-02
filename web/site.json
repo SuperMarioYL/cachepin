@@ -224,8 +224,14 @@
       }
     ]
   },
-  "content_version": "0.12.0",
+  "content_version": "0.13.0",
   "changelog": [
+    {
+      "version": "v0.13.0",
+      "date": "2026-12-03",
+      "zh": "v0.13.0：四项修复 + 一项版本守卫——--pin 重新序列化不再改写未变化的消息字节：内容里的 <、>、& 不再被转义，字段顺序与显式空值保持 harness 发送时的原样，上游前缀缓存不再被无声打断；代理启动失败时不再回显 --upstream 里的凭据；人类可读行不再对发生变化的轮次声称「保留 100%」；被丢弃的消息改为报告消息数量变化，而不是请求中不存在的下标；版本锁步测试同时校验站点 changelog 首条的中英文正文。",
+      "en": "v0.13.0: four fixes plus one version guard — the --pin re-marshal no longer rewrites unchanged message bytes: <, > and & in content stay unescaped, field order and explicit empty values are preserved as the harness sent them, so the upstream prefix cache is no longer silently broken; proxy setup errors no longer echo credentials from --upstream; the human line no longer claims 100% preserved on a turn it also flags as changed; a dropped message is reported as a message-count change instead of an index the request does not have; and the version-lockstep test now also covers the site changelog head's zh/en prose."
+    },
     {
       "version": "v0.12.0",
       "date": "2026-10-27",

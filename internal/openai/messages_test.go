@@ -240,3 +240,69 @@ func TestParseChatRequestRejectsTrailingData(t *testing.T) {
 		}
 	}
 }
+
+// TestMarshalPreservesMessageBytes is the regression test for
+// fix-pin-remarshal-rewrites-message-bytes (v0.13.0). Message.MarshalJSON used
+// to rebuild every message in declaration order with omitempty semantics, so a
+// parsed message whose keys were interleaved (cache_control before content) or
+// explicitly empty (name: "", tool_call_id: "") was rewritten on the --pin
+// re-marshal; the upstream prefix cache keys on body bytes, so that silently
+// invalidated the prefix for messages CachePin never meant to change. On the
+// v0.12.0 tag each of these bodies round-trips to a different byte string.
+func TestMarshalPreservesMessageBytes(t *testing.T) {
+	bodies := []string{
+		// unmodeled field interleaved between role and content
+		`{"model":"m","messages":[{"role":"system","cache_control":{"type":"ephemeral"},"content":"s"},{"role":"user","content":"u"}]}`,
+		// modeled keys out of declaration order
+		`{"model":"m","messages":[{"content":"s","role":"system"}]}`,
+		// explicit empty string values are part of the wire form
+		`{"model":"m","messages":[{"role":"tool","content":"x","tool_call_id":"","name":""}]}`,
+	}
+	for _, body := range bodies {
+		req, err := ParseChatRequest([]byte(body))
+		if err != nil {
+			t.Fatalf("ParseChatRequest(%s): %v", body, err)
+		}
+		req.SetMessages(req.Messages)
+		out, err := req.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if string(out) != body {
+			t.Errorf("re-marshal rewrote message bytes;\n got: %s\nwant: %s", out, body)
+		}
+	}
+}
+
+// TestMarshalPreservesContentWithHTMLChars is the highest-impact slice of
+// fix-pin-remarshal-rewrites-message-bytes: Content/ToolCalls are
+// json.RawMessage, and marshaling them through encoding/json HTML-escapes <, >
+// and & (and compacts structural whitespace). Coding-agent conversations
+// routinely contain markup, generics or &&, so every --pin re-marshal changed
+// the forwarded bytes at the first such character while the metrics reported 0
+// reprocessed tokens. Reproduced on v0.12.0: "compare a<b && c>d" came back as
+// "compare a\u003cb \u0026\u0026 c\u003ed".
+func TestMarshalPreservesContentWithHTMLChars(t *testing.T) {
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"compare a<b && c>d"},` +
+		`{"role":"assistant","content":[{"type":"text","text":"<div>x</div>"}],` +
+		`"tool_calls":[{"id":"1","function":{"name":"f","arguments":"{\"q\":\"a&b\"}"}}]}` +
+		`]}`
+	req, err := ParseChatRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("ParseChatRequest: %v", err)
+	}
+	req.SetMessages(req.Messages)
+	out, err := req.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if string(out) != body {
+		t.Errorf("re-marshal HTML-escaped message bytes;\n got: %s\nwant: %s", out, body)
+	}
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(string(out), escaped) {
+			t.Errorf("re-marshaled body rewrote content to %s: %s", escaped, out)
+		}
+	}
+}

@@ -39,78 +39,196 @@ type Message struct {
 	// LongestCommonPrefix detect a cache_control change on an early message as a
 	// real break instead of reporting silent-green metrics.
 	raw map[string]json.RawMessage
+	// order is the per-message key order the harness sent, captured on parse so
+	// MarshalJSON can re-emit the object in that same order and in the same shape
+	// (v0.13.0, fix-pin-remarshal-rewrites-message-bytes). Without it every
+	// re-marshal rebuilt the message in declaration order — moving an interleaved
+	// cache_control after content and dropping an explicitly empty name /
+	// tool_call_id — so the --pin body diverged from what the harness sent.
+	order []string
 }
 
 // knownMessageFields are the per-message fields the Message struct models; the
 // remainder of a parsed message object is carried verbatim in Message.raw.
 var knownMessageFields = []string{"role", "content", "name", "tool_calls", "tool_call_id"}
 
-// messageWire is the modeled slice of a Message, used to serialize the known
-// fields in their fixed declaration order (the wire form wireBytes / LintLayout
-// rely on) with the same omitempty semantics the original struct tags had.
-// It is a distinct type so json.Marshal(messageWire{...}) uses the default
-// struct marshal (not Message.MarshalJSON), keeping the modeled-field bytes
-// byte-identical to the pre-v0.8.0 output.
-type messageWire struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content,omitempty"`
-	Name       string          `json:"name,omitempty"`
-	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-}
-
 // MarshalJSON re-serializes a Message preserving every field it was parsed
-// from: the modeled fields in declaration order (byte-identical to the prior
-// struct marshal when no unknown fields are present, so wireBytes / LintLayout
-// and existing pin-mode forwarding tests are unchanged) followed by any
-// unmodeled per-message fields carried in raw, in sorted key order for
-// determinism.
+// from and — since v0.13.0 (fix-pin-remarshal-rewrites-message-bytes) — the
+// exact per-message key order and wire shape the harness sent: modeled fields
+// in their source position, unmodeled fields where they appeared, and
+// Content/ToolCalls as the verbatim raw bytes rather than through
+// encoding/json, which HTML-escapes <, > and & and would rewrite an unchanged
+// message. A Message built in Go (no source order) falls back to declaration
+// order with the same omitempty semantics as before.
 func (m Message) MarshalJSON() ([]byte, error) {
-	w := messageWire{
-		Role: m.Role, Content: m.Content, Name: m.Name,
-		ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID,
-	}
-	b, err := json.Marshal(w)
+	// Modeled values in wire form. The string fields go through json.Marshal
+	// (the escaping the pre-v0.13.0 struct marshal used); Content and ToolCalls
+	// are emitted as the raw bytes the harness sent.
+	role, err := json.Marshal(m.Role)
 	if err != nil {
-		return nil, fmt.Errorf("openai: marshal message: %w", err)
+		return nil, fmt.Errorf("openai: marshal message role: %w", err)
 	}
-	if len(m.raw) == 0 {
-		return b, nil
+	name, err := json.Marshal(m.Name)
+	if err != nil {
+		return nil, fmt.Errorf("openai: marshal message name: %w", err)
 	}
-	keys := make([]string, 0, len(m.raw))
-	for k := range m.raw {
-		keys = append(keys, k)
+	toolCallID, err := json.Marshal(m.ToolCallID)
+	if err != nil {
+		return nil, fmt.Errorf("openai: marshal message tool_call_id: %w", err)
 	}
-	sort.Strings(keys)
-	// b is "{...}" with at least the "role" field (no omitempty on role), so
-	// strip the closing brace and append the unknown fields before re-closing.
-	var buf bytes.Buffer
-	buf.Write(b[:len(b)-1])
-	for _, k := range keys {
-		buf.WriteByte(',')
-		kb, err := json.Marshal(k)
-		if err != nil {
-			return nil, fmt.Errorf("openai: marshal message field %q: %w", k, err)
+
+	// present reports the wire form of a modeled field. A field recorded in
+	// m.order was explicitly sent, so an empty string value (name: "",
+	// tool_call_id: "") is re-emitted rather than dropped; for a Message built in
+	// Go (no order) the pre-v0.13.0 omitempty semantics apply.
+	present := func(key string) (json.RawMessage, bool) {
+		switch key {
+		case "role":
+			return role, true
+		case "content":
+			if len(m.Content) > 0 {
+				return m.Content, true
+			}
+		case "name":
+			if m.Name != "" || m.sourced(key) {
+				return name, true
+			}
+		case "tool_calls":
+			if len(m.ToolCalls) > 0 {
+				return m.ToolCalls, true
+			}
+		case "tool_call_id":
+			if m.ToolCallID != "" || m.sourced(key) {
+				return toolCallID, true
+			}
 		}
+		return nil, false
+	}
+
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	first := true
+	emit := func(key string, value json.RawMessage) {
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		kb, _ := json.Marshal(key)
 		buf.Write(kb)
 		buf.WriteByte(':')
-		buf.Write(m.raw[k])
+		buf.Write(value)
+	}
+
+	emitted := make(map[string]bool, len(knownMessageFields)+len(m.raw))
+	// Source order first, so interleaved unmodeled fields (cache_control before
+	// content) stay exactly where the harness put them.
+	for _, k := range m.order {
+		if isKnownMessageField(k) {
+			if v, ok := present(k); ok {
+				emit(k, v)
+				emitted[k] = true
+			}
+			continue
+		}
+		if v, ok := m.raw[k]; ok {
+			emit(k, v)
+			emitted[k] = true
+		}
+	}
+	// Modeled fields the source did not carry (or a Go-built Message) in
+	// declaration order, omitting empty values.
+	for _, k := range knownMessageFields {
+		if emitted[k] {
+			continue
+		}
+		if v, ok := present(k); ok {
+			emit(k, v)
+			emitted[k] = true
+		}
+	}
+	// Unmodeled fields with no recorded source position, in sorted key order (the
+	// v0.8.0 deterministic order).
+	var extra []string
+	for k := range m.raw {
+		if !emitted[k] {
+			extra = append(extra, k)
+		}
+	}
+	sort.Strings(extra)
+	for _, k := range extra {
+		emit(k, m.raw[k])
 	}
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
 }
 
-// UnmarshalJSON decodes a message object into the modeled fields and preserves
-// every remaining per-message field verbatim in raw, so a subsequent
+// sourced reports whether key was present in the message object the harness
+// sent, which is what distinguishes an explicit empty value from an omitted one.
+func (m Message) sourced(key string) bool {
+	for _, k := range m.order {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownMessageField(key string) bool {
+	for _, k := range knownMessageFields {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// UnmarshalJSON decodes a message object into the modeled fields, records the
+// key order it was sent in (so MarshalJSON can re-emit the same shape), and
+// preserves every remaining per-message field verbatim in raw, so a subsequent
 // MarshalJSON re-emits it. This is what keeps cache_control (and other
-// provider-specific fields) from being stripped on the --pin reconcile
-// re-marshal (cmd/cachepin/main.go calls req.SetMessages(reconciled) then
-// req.Marshal(), re-serializing from the parsed structs).
+// provider-specific fields) from being stripped, reordered, or re-escaped on the
+// --pin reconcile re-marshal (cmd/cachepin/main.go calls req.SetMessages(reconciled)
+// then req.Marshal(), re-serializing from the parsed structs).
 func (m *Message) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
 		return fmt.Errorf("openai: parse message: %w", err)
 	}
+	if tok == nil {
+		// A JSON null message decodes to an empty message, matching the prior
+		// json.Unmarshal-into-a-map behavior.
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("openai: parse message: not a JSON object")
+	}
+	raw := make(map[string]json.RawMessage)
+	var order []string
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("openai: parse message key: %w", err)
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return fmt.Errorf("openai: parse message: unexpected key token %v", ktok)
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return fmt.Errorf("openai: parse message field %q: %w", key, err)
+		}
+		// Record the first position of each key; a repeated key is last-wins in
+		// raw and must not be re-emitted twice.
+		if _, seen := raw[key]; !seen {
+			order = append(order, key)
+		}
+		raw[key] = v
+	}
+	if _, err := dec.Token(); err != nil { // consume the closing brace
+		return fmt.Errorf("openai: parse message close: %w", err)
+	}
+
 	if v, ok := raw["role"]; ok {
 		if err := json.Unmarshal(v, &m.Role); err != nil {
 			return fmt.Errorf("openai: parse message role: %w", err)
@@ -141,6 +259,7 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 			m.raw[k] = append([]byte(nil), v...)
 		}
 	}
+	m.order = order
 	return nil
 }
 
@@ -303,7 +422,7 @@ func (r *ChatRequest) SetMessages(msgs []Message) {
 // the top-level keys breaks the cache at byte 0 even when the content is
 // unchanged (v0.9.0, fix-pin-remarshal-reorders-top-level-fields).
 func (r *ChatRequest) Marshal() ([]byte, error) {
-	msgs, err := json.Marshal(r.Messages)
+	msgs, err := marshalMessages(r.Messages)
 	if err != nil {
 		return nil, fmt.Errorf("openai: marshal messages: %w", err)
 	}
@@ -365,5 +484,33 @@ func (r *ChatRequest) Marshal() ([]byte, error) {
 		}
 	}
 	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+// marshalMessages serializes the message array by calling each Message's
+// MarshalJSON directly. Going through json.Marshal would hand the already
+// faithful per-message bytes back to encoding/json, whose compaction
+// HTML-escapes <, > and & and rewrites structural whitespace — silently
+// changing bytes the harness sent and breaking the upstream prefix cache at the
+// first such message while the metrics stay green (v0.13.0,
+// fix-pin-remarshal-rewrites-message-bytes).
+func marshalMessages(msgs []Message) (json.RawMessage, error) {
+	if msgs == nil {
+		// A parsed "messages": null keeps its wire form.
+		return json.RawMessage("null"), nil
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, m := range msgs {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		b, err := m.MarshalJSON()
+		if err != nil {
+			return nil, fmt.Errorf("openai: marshal message: %w", err)
+		}
+		buf.Write(b)
+	}
+	buf.WriteByte(']')
 	return buf.Bytes(), nil
 }

@@ -156,3 +156,61 @@ func changelogHeadVersion(t *testing.T, path string) string {
 	t.Fatalf("no `## [version]` entry found in %s", path)
 	return ""
 }
+
+// TestSiteChangelogProseNamesCurrentVersion is the v0.13.0 lockstep guard
+// (m5_quality_lockstep_site_changelog_prose). version_test's lockstep test
+// covers the machine-readable copies of the version, but web/site.json's
+// changelog head also carries the release in its rendered prose ("vX.Y.Z：…" /
+// "vX.Y.Z: …"). A release that bumps the fields but forgets the prose ships a
+// site whose newest entry is labelled with one version while its body describes
+// another; on the v0.12.0 tag, editing changelog[0].zh to name v0.11.0 left the
+// suite green. Proved load-bearing by bumping VERSION alone: this test fails
+// while the prose still names the old release.
+func TestSiteChangelogProseNamesCurrentVersion(t *testing.T) {
+	b, err := os.ReadFile("web/site.json")
+	if err != nil {
+		t.Fatalf("read web/site.json: %v", err)
+	}
+	var s struct {
+		Changelog []struct {
+			Version string          `json:"version"`
+			Zh      json.RawMessage `json:"zh"`
+			En      json.RawMessage `json:"en"`
+		} `json:"changelog"`
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatalf("parse web/site.json: %v", err)
+	}
+	if len(s.Changelog) == 0 {
+		t.Fatal("web/site.json has an empty changelog array; the newest release must be listed")
+	}
+	head := s.Changelog[0]
+	zh, en := firstProse(t, head.Zh), firstProse(t, head.En)
+	if zh == "" || en == "" {
+		t.Fatalf("changelog head %q is missing its zh/en prose", head.Version)
+	}
+	wantZh := "v" + Version + "："
+	wantEn := "v" + Version + ": "
+	if !strings.HasPrefix(zh, wantZh) {
+		t.Errorf("site changelog head zh prose does not name the release: got %q, want prefix %q", zh, wantZh)
+	}
+	if !strings.HasPrefix(en, wantEn) {
+		t.Errorf("site changelog head en prose does not name the release: got %q, want prefix %q", en, wantEn)
+	}
+}
+
+// firstProse returns the first text block of a site changelog field, which the
+// schema allows to be a plain string or an array of paragraphs.
+func firstProse(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err == nil && len(arr) > 0 {
+		return arr[0]
+	}
+	t.Fatalf("site changelog prose is neither a string nor a non-empty string array: %s", raw)
+	return ""
+}

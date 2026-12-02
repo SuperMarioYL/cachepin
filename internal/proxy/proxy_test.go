@@ -383,3 +383,67 @@ func TestErrorHandlerRedactsUpstreamCredentials(t *testing.T) {
 		t.Errorf("502 body should still name the upstream host; got %q", string(body))
 	}
 }
+
+// TestNewErrorMessagesRedactUpstreamCredentials is the regression test for
+// fix-upstream-error-credential-leak (v0.13.0). proxy.New echoed the raw
+// --upstream in both of its configuration errors, and the parse-error path also
+// wrapped url.Error, whose message embeds that URL — so an operator whose
+// upstream carried a credential (userinfo or a query key) and who hit a setup
+// error saw the credential printed on stderr, undoing the startup-log and
+// 502-body redaction. On the v0.12.0 tag both cases below print the literal
+// password "secret".
+func TestNewErrorMessagesRedactUpstreamCredentials(t *testing.T) {
+	cases := []struct {
+		upstream string
+		wantHost string
+		wantWhy  string
+	}{
+		// url.Parse fails (bad %-escape): the wrapped url.Error embeds the URL.
+		{"http://user:secret@host/%zz", "host", "invalid URL escape"},
+		// url.Parse succeeds as scheme "user" + hostless opaque; New rejects it.
+		{"user:secret@localhost:8080", "localhost:8080", "absolute URL"},
+	}
+	for _, c := range cases {
+		_, err := New(c.upstream)
+		if err == nil {
+			t.Fatalf("New(%q) = nil error, want a configuration error", c.upstream)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "secret") {
+			t.Errorf("New(%q) error leaked the credential: %q", c.upstream, msg)
+		}
+		if !strings.Contains(msg, c.wantHost) {
+			t.Errorf("New(%q) error should still name %q; got %q", c.upstream, c.wantHost, msg)
+		}
+		if !strings.Contains(msg, c.wantWhy) {
+			t.Errorf("New(%q) error should keep the parse cause %q; got %q", c.upstream, c.wantWhy, msg)
+		}
+	}
+}
+
+// TestRedactedUpstreamStripsUnparseableCredential covers the helper gap the
+// fix above exposed: RedactedUpstream returned its input verbatim when
+// url.Parse failed, so it could not sanitize exactly the inputs New's error
+// path needs to report. The textual fallback now drops the query and the
+// userinfo before the authority, and leaves an '@' that belongs to a path
+// alone.
+func TestRedactedUpstreamStripsUnparseableCredential(t *testing.T) {
+	cases := map[string]string{
+		"http://user:secret@host/%zz":             "http://host/%zz",
+		"http://user:secret@host/%zz?api_key=sk":  "http://host/%zz",
+		"user:secret@localhost:8080":              "localhost:8080",
+		"user:sk-SECRET@localhost:8080?api_key=x": "localhost:8080",
+		"http://host/a@b/%zz":                     "http://host/a@b/%zz", // '@' after the authority is a path char
+	}
+	for raw, want := range cases {
+		got := RedactedUpstream(raw)
+		if got != want {
+			t.Errorf("RedactedUpstream(%q) = %q, want %q", raw, got, want)
+		}
+		for _, leak := range []string{"secret", "SECRET", "sk-", "api_key"} {
+			if strings.Contains(strings.ToLower(got), strings.ToLower(leak)) {
+				t.Errorf("RedactedUpstream(%q) leaked %q: %q", raw, leak, got)
+			}
+		}
+	}
+}

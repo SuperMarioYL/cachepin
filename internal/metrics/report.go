@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -132,13 +133,31 @@ func (r *Reporter) Report(t session.Turn) error {
 // turn was forwarded unreconciled, a trailing warning is appended so the user
 // knows the green "0 reprocessed" line does not mean pin is working.
 func HumanLine(t session.Turn) string {
-	line := fmt.Sprintf("turn %d | prefix preserved %.0f%% | %s tokens reprocessed",
-		t.TurnNum, t.PreservedPrefixPct, humanizeTokens(t.ReprocessedTokens))
+	// A mutated turn has LCP < PrevLen, so its true share is strictly below 100%,
+	// but "%.0f" rounds e.g. 99.5 up to "100%" — which then contradicts the
+	// MUTATION / reprocessed-token note printed on the same line (v0.13.0,
+	// fix-human-line-reports-100-percent-on-mutation). Keep the integer form
+	// everywhere else and use the truncated one-decimal value only when the
+	// integer form would claim a fully preserved prefix on a mutation.
+	pct := fmt.Sprintf("%.0f", t.PreservedPrefixPct)
+	if t.Mutated && pct == "100" {
+		pct = fmt.Sprintf("%.1f", math.Trunc(t.PreservedPrefixPct*10)/10)
+	}
+	line := fmt.Sprintf("turn %d | prefix preserved %s%% | %s tokens reprocessed",
+		t.TurnNum, pct, humanizeTokens(t.ReprocessedTokens))
 	if t.Mutated {
-		line += fmt.Sprintf(" | MUTATION at msg[%d]", t.MutationIndex)
+		if t.Layout.Diverged && t.Layout.Field == "message-count" {
+			// A dropped tail message sets MutationIndex = len(incoming), an index
+			// that does not exist in the request; report the drop itself instead
+			// (v0.13.0, fix-human-line-dropped-message-index).
+			line += fmt.Sprintf(" | messages dropped (count %d -> %d)", t.PrevLen, t.IncomingLen)
+		} else {
+			line += fmt.Sprintf(" | MUTATION at msg[%d]", t.MutationIndex)
+		}
 	}
 	// m4 linter: when the layout diff pinpoints a within-message break, name the
-	// exact byte offset and the field that broke prefix-stability.
+	// exact byte offset and the field that broke prefix-stability. A
+	// message-count divergence was already reported above as a drop.
 	if t.Layout.Diverged && t.Layout.Field != "" && t.Layout.Field != "message-count" {
 		line += fmt.Sprintf(" | %s broke prefix at byte %d", t.Layout.Field, t.Layout.ByteOffset)
 	}

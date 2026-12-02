@@ -286,3 +286,73 @@ func TestReportBothSinkErrorsSurface(t *testing.T) {
 type failingWriter struct{ err error }
 
 func (w *failingWriter) Write(p []byte) (int, error) { return 0, w.err }
+
+// TestHumanLineNeverClaimsFullPrefixOnMutation is the regression test for
+// fix-human-line-reports-100-percent-on-mutation (v0.13.0). A mutated turn has
+// LCP < PrevLen so its share is strictly below 100%, but HumanLine's "%.0f"
+// rounds 99.5-99.99 up to 100% — printing "prefix preserved 100% | ~12k tokens
+// reprocessed | MUTATION at msg[199]" on one line. The 199/200 case reproduces
+// it exactly; the format must stay whole-percent everywhere else.
+func TestHumanLineNeverClaimsFullPrefixOnMutation(t *testing.T) {
+	mutated := session.Turn{
+		TurnNum: 2, PrevLen: 200, IncomingLen: 200, LCP: 199,
+		Mutated: true, MutationIndex: 199, PreservedPrefixPct: 99.5,
+		ReprocessedTokens: 12345,
+		Layout:            openai.LayoutDiff{Diverged: true, ByteOffset: 10, MessageIndex: 199, Field: "content"},
+	}
+	line := HumanLine(mutated)
+	if strings.Contains(line, "100%") {
+		t.Errorf("mutated turn claims a fully preserved prefix: %q", line)
+	}
+	if !strings.Contains(line, "prefix preserved 99.5%") {
+		t.Errorf("mutated 99.5%% turn should print its real share; got %q", line)
+	}
+	if !strings.Contains(line, "MUTATION at msg[199]") {
+		t.Errorf("mutated turn lost its mutation marker: %q", line)
+	}
+
+	// A clean first turn legitimately preserves everything.
+	if line := HumanLine(session.Turn{TurnNum: 1, PreservedPrefixPct: 100}); !strings.Contains(line, "prefix preserved 100%") {
+		t.Errorf("clean turn should still print 100%%: %q", line)
+	}
+	// A wider mutation keeps the established whole-percent rendering.
+	wider := session.Turn{
+		TurnNum: 3, PrevLen: 3, IncomingLen: 4, LCP: 2,
+		Mutated: true, MutationIndex: 2, PreservedPrefixPct: 66.66666666666667,
+		ReprocessedTokens: 10,
+		Layout:            openai.LayoutDiff{Diverged: true, ByteOffset: 10, MessageIndex: 2, Field: "content"},
+	}
+	if line := HumanLine(wider); !strings.Contains(line, "prefix preserved 67%") {
+		t.Errorf("wider mutation should keep whole-percent output; got %q", line)
+	}
+}
+
+// TestHumanLineReportsDroppedMessageCount is the regression test for
+// fix-human-line-dropped-message-index (v0.13.0). When the harness drops a tail
+// message the tracker sets MutationIndex = LCP = len(incoming), so HumanLine
+// printed "MUTATION at msg[2]" for a request that only has msg[0] and msg[1],
+// and suppressed the linter's message-count explanation. It must report the
+// drop instead; a within-array mutation keeps the msg[k] form.
+func TestHumanLineReportsDroppedMessageCount(t *testing.T) {
+	tr := session.NewTracker()
+	tr.Observe([]openai.Message{mj("system", "s"), mj("user", "anchor"), mj("assistant", "a1")})
+	turn := tr.Observe([]openai.Message{mj("system", "s"), mj("user", "anchor")})
+	if !turn.Mutated || turn.Layout.Field != "message-count" {
+		t.Fatalf("precondition: want a message-count mutation, got mutated=%v field=%q", turn.Mutated, turn.Layout.Field)
+	}
+	line := HumanLine(turn)
+	if !strings.Contains(line, "messages dropped (count 3 -> 2)") {
+		t.Errorf("dropped-message line should report the count change; got %q", line)
+	}
+	if strings.Contains(line, "MUTATION at msg[2]") {
+		t.Errorf("dropped-message line points at a message index the 2-message request does not have: %q", line)
+	}
+
+	// A rewritten message within the request still gets its real index.
+	tr2 := session.NewTracker()
+	tr2.Observe([]openai.Message{mj("system", "s"), mj("user", "anchor"), mj("assistant", "a1")})
+	rewritten := tr2.Observe([]openai.Message{mj("system", "s"), mj("user", "anchor"), mj("assistant", "a1X")})
+	if line := HumanLine(rewritten); !strings.Contains(line, "MUTATION at msg[2]") {
+		t.Errorf("within-array mutation should keep the msg[2] marker; got %q", line)
+	}
+}

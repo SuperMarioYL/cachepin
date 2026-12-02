@@ -97,9 +97,12 @@ func LintLayout(canonical, incoming []Message) LayoutDiff {
 
 // wireBytes is the canonical serialized form of a single message — what the
 // upstream effectively hashes for its prefix cache. It is deterministic for a
-// given Message because the struct fields serialize in a fixed order.
+// given Message because the struct fields serialize in a fixed order. It calls
+// MarshalJSON directly (not json.Marshal, whose outer compaction HTML-escapes
+// < > &) so the linter's byte offsets describe the same bytes --pin forwards
+// (v0.13.0, fix-pin-remarshal-rewrites-message-bytes).
 func wireBytes(m Message) []byte {
-	b, err := json.Marshal(m)
+	b, err := m.MarshalJSON()
 	if err != nil {
 		// Marshal of this struct cannot fail for well-formed inputs; fall back
 		// to a stable byte representation so the linter never panics.
